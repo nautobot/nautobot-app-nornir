@@ -2,7 +2,7 @@
 # pylint: disable=unsupported-assignment-operation,unsubscriptable-object,no-member,duplicate-code
 
 from copy import deepcopy
-from typing import Any, Dict, Generator, List, Tuple
+from typing import Any, Dict, Generator, Iterable, List, Optional, Tuple
 from uuid import UUID
 
 from django.db.models import QuerySet
@@ -50,10 +50,23 @@ def _walk_locations_up(tree: _LocationsTree, location_id: UUID):
         location = location.get("parent")
 
 
-def _read_locations_tree() -> _LocationsTree:
-    result = {
-        item["id"]: item for item in Location.objects.all().values("id", "name", "parent_id", "location_type__name")
-    }
+def _read_locations_tree(location_ids: Optional[Iterable[UUID]] = None) -> _LocationsTree:
+    """Read the location tree into a dict. The location ID is the key.
+
+    Args:
+        location_ids: The locations to read. The function also reads the parents of these locations,
+            with one query for each tree level. If the value is `None`, the function reads all locations.
+    """
+    fields = ("id", "name", "parent_id", "location_type__name")
+    if location_ids is None:
+        result = {item["id"]: item for item in Location.objects.values(*fields)}
+    else:
+        result = {}
+        frontier = {location_id for location_id in location_ids if location_id}
+        while frontier:
+            for item in Location.objects.filter(id__in=frontier).values(*fields):
+                result[item["id"]] = item
+            frontier = {item["parent_id"] for item in result.values() if item["parent_id"]} - result.keys()
 
     for item in result.values():
         item["is_allowed"] = _is_location_type_allowed(item["location_type__name"])
@@ -64,9 +77,10 @@ def _read_locations_tree() -> _LocationsTree:
 
 
 def _generate_devices_to_locations(queryset: QuerySet) -> Generator[Tuple[str, List[str]], None, None]:
-    locations = _read_locations_tree()
+    devices = list(queryset.values("name", "location_id"))
+    locations = _read_locations_tree({item["location_id"] for item in devices})
 
-    for item in queryset.values("name", "location_id"):
+    for item in devices:
         yield (
             item["name"],
             [f"location__{location['name']}" for location in _walk_locations_up(locations, item["location_id"])],
@@ -108,22 +122,26 @@ def _set_host(data: Dict[str, Any], name: str, groups, host, defaults) -> Host:
         driver_options["hostname"] = value.get("hostname")
         driver_options["username"] = value.get("username")
         driver_options["port"] = value.get("port")
-        driver_options["extras"] = value.get("extras")
+        # Make a copy. The host ConnectionOptions must not share a dict with host.data.
+        driver_options["extras"] = deepcopy(value.get("extras"))
         connection_option[driver] = ConnectionOptions(**driver_options)
+    # `create_host` makes new `data` and `groups` for each device. Thus, this function does not copy them.
+    # A copy of `data` also copies the Device object in data["obj"] and its related objects.
+    # All hosts use the same `defaults` object, as in Nornir.
     return Host(
         name=name,
         hostname=host["hostname"],
         username=host["username"],
         password=host["password"],
         platform=host["platform"],
-        data=deepcopy(data),
-        groups=deepcopy(groups),
-        defaults=deepcopy(defaults),
-        connection_options=deepcopy(connection_option),
+        data=data,
+        groups=list(groups),
+        defaults=defaults,
+        connection_options=connection_option,
     )
 
 
-class NautobotORMInventory:
+class NautobotORMInventory:  # pylint: disable=too-many-instance-attributes
     """Construct a inventory object for Nornir based on a Nautobot ORM."""
 
     def __init__(  # pylint: disable=too-many-arguments
@@ -150,7 +168,8 @@ class NautobotORMInventory:
         # Initialize the Credentials Management Object
         # Based on the class name defined in the parameters
         # At creation time, pass the credentials_params dict to the class
-        if isinstance(queryset, QuerySet) and not queryset:
+        # Use `.exists()`. A boolean check on the queryset reads all devices.
+        if isinstance(queryset, QuerySet) and not queryset.exists():
             raise NornirNautobotException(get_error_message("E2001"))
         self.queryset = queryset
         self.filters = filters
@@ -162,6 +181,7 @@ class NautobotORMInventory:
         self.params = params
         self.defaults = defaults or {}
         self.hosts_to_locations = {}
+        self._location_slugs = {}
 
     def load(self) -> Inventory:
         """Standard Nornir 3 load method boilerplate."""
@@ -178,6 +198,8 @@ class NautobotORMInventory:
         if not self.params:
             self.params = {}
 
+        # Get all the related data that `create_host`, the groups, and the credentials classes use.
+        # This uses a fixed number of queries. It does not use queries for each device.
         self.queryset = self.queryset.select_related(
             "role",
             "device_type",
@@ -185,7 +207,14 @@ class NautobotORMInventory:
             "location",
             "platform",
             "tenant",
-        )
+            "primary_ip4",
+            "primary_ip6",
+            "secrets_group",
+        ).prefetch_related("secrets_group__secrets_group_associations__secret")
+        # Calculate the config context data in the device query.
+        # Then `device.get_config_context()` does not run a query each time that it is called.
+        if "config_context_data" not in self.queryset.query.annotations:
+            self.queryset = self.queryset.annotate_config_context_data()
 
         # Initialize Hosts and Groups vars
         hosts = Hosts()
@@ -197,6 +226,7 @@ class NautobotORMInventory:
         else:
             cred = self.cred_class()
 
+        self._location_slugs = {}
         self.hosts_to_locations = self.get_all_devices_to_parent_mapping()
 
         # Create all hosts
@@ -244,18 +274,22 @@ class NautobotORMInventory:
             raise NornirNautobotException(get_error_message("E2003", device=device))
         if not device.platform.network_driver:
             raise NornirNautobotException(get_error_message("E2004", device=device))
+        network_driver_mappings = device.platform.network_driver_mappings
+        # Calculate one time for each device. The annotation from `load()` removes the need for a query.
+        config_context = device.get_config_context()
+
         # These keys platform & network_driver_mappings are only used for connection_options within _set_host
         host["platform"] = device.platform.network_driver
-        host["network_driver_mappings"] = device.platform.network_driver_mappings
+        host["network_driver_mappings"] = network_driver_mappings
         host["data"]["id"] = device.id
         host["data"]["type"] = device.device_type.model
-        host["data"]["location"] = device.location.natural_slug
+        host["data"]["location"] = self._get_location_slug(device.location)
         host["data"]["role"] = device.role.name
-        host["data"]["config_context"] = dict(device.get_config_context())
+        host["data"]["config_context"] = dict(config_context)
         host["data"]["custom_field_data"] = device.custom_field_data
         host["data"]["obj"] = device
 
-        for driver, value in device.platform.network_driver_mappings.items():
+        for driver, value in network_driver_mappings.items():
             if value:
                 host["data"][f"{driver}_driver"] = value
 
@@ -269,8 +303,10 @@ class NautobotORMInventory:
         # This dict comprehension returns {'napalm': {}, 'netmiko': {}....}
         global_options = PLUGIN_CFG.get("connection_options", {item: {} for item in DRIVERS})
         if PLUGIN_CFG.get("use_config_context", {}).get("connection_options"):
-            config_context_options = (
-                device.get_config_context().get("nautobot_plugin_nornir", {}).get("connection_options", {})
+            # Make a copy. `_build_out_secret_paths` changes these dicts.
+            # These changes must not go into host.data["config_context"].
+            config_context_options = deepcopy(
+                config_context.get("nautobot_plugin_nornir", {}).get("connection_options", {})
             )
             conn_options = {**global_options, **config_context_options}
         else:
@@ -285,13 +321,23 @@ class NautobotORMInventory:
         ]
 
         for driver in DRIVERS:
-            if not device.platform.network_driver_mappings.get(driver):
+            if not network_driver_mappings.get(driver):
                 continue
             if not host["data"]["connection_options"].get(driver):
                 host["data"]["connection_options"][driver] = {}
-            host["data"]["connection_options"][driver]["platform"] = device.platform.network_driver_mappings[driver]
+            host["data"]["connection_options"][driver]["platform"] = network_driver_mappings[driver]
 
         return host
+
+    def _get_location_slug(self, location):
+        """Return `location.natural_slug`. Calculate it one time for each location in an inventory load.
+
+        Each `natural_slug` call reads the parent locations and the tree depth from the database.
+        If it is calculated for each device, each device uses many queries.
+        """
+        if location.pk not in self._location_slugs:
+            self._location_slugs[location.pk] = location.natural_slug
+        return self._location_slugs[location.pk]
 
     @staticmethod
     def get_host_groups(device):
@@ -320,4 +366,5 @@ class NautobotORMInventory:
 
     def get_all_devices_to_parent_mapping(self) -> Dict[str, List[str]]:
         """Generates all devices and their location name including parent locations."""
-        return dict(_generate_devices_to_locations(self.queryset or Device.objects.all()))
+        queryset = self.queryset if self.queryset is not None else Device.objects.all()
+        return dict(_generate_devices_to_locations(queryset))

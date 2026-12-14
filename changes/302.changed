@@ -1,0 +1,5 @@
+Changed `NautobotORMInventory` to load the inventory with a fixed number of database queries. The number of queries no longer increases with the number of devices.
+Changed `NautobotORMInventory` to read only the locations of the inventory devices and the parents of those locations.
+Changed `NautobotORMInventory` to calculate the config context in the device query, and to calculate it one time for each device.
+Changed inventory hosts to use one shared `Defaults` object, as in Nornir.
+Changed `host.data["obj"]` to contain the Device object from the queryset, not a copy of it.
