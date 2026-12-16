@@ -1,0 +1,1 @@
+Fixed the compatibility matrix so the 3.x row lists `3.99.99` as the last supported Nautobot version.
